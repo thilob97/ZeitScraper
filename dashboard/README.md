@@ -93,3 +93,11 @@ den aktuellen Stand – inklusive Scraper-Status (wie viele Läufe zuletzt leer 
 ```bash
 python3 scripts/build_live_json.py
 ```
+
+**Entdopplung:** über die Artikel-Adresse (ohne Query-String). Über den Titel-Hash gezählt würden
+nachträglich umbenannte Meldungen mehrfach zählen und gleichlautende Titel wie „Bilder des Tages“
+zu einem Artikel verschmelzen.
+
+**Status (Dezember 2026):** Seit dem 15.09.2026 sperrt zeit.de automatisierte Abrufe (Bot-Schutz
+von Centinel Analytica, `robots.txt` mit `Disallow: /` und Vorbehalt nach § 44b UrhG). Der tägliche
+Workflow ist deshalb in GitHub deaktiviert. Erlaubnis lässt sich bei crawl-request@zeit.de anfragen.
