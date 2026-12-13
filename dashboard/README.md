@@ -83,3 +83,13 @@ dashboard/index.html       →  Self-contained Dashboard (Chart.js + vis.js)
 neo4j/neo4j_import.cypher  →  Neo4j Cypher Import-Script
 scripts/                   →  Python-Pipeline (consolidate, generate, update)
 ```
+## Live-Daten für elric.dev
+
+`scripts/build_live_json.py` erzeugt `live/zeitscraper.json` (≈ 180 KB, nur Standardbibliothek).
+Der tägliche Workflow ruft es nach dem Scrape auf und committet die Datei mit. Das öffentliche
+Dashboard unter <https://elric.dev/zeitscraper/> lädt sie direkt von GitHub und zeigt so immer
+den aktuellen Stand – inklusive Scraper-Status (wie viele Läufe zuletzt leer waren).
+
+```bash
+python3 scripts/build_live_json.py
+```
