@@ -31,6 +31,9 @@ jobs:
         run:
           go run .
           # get the output file from the previous step and push it to the repo
+      - name: Build live dashboard data
+        # live/zeitscraper.json feeds https://elric.dev/zeitscraper/ (standard library only)
+        run: python3 scripts/build_live_json.py
       - name: Run the Action
         uses: devops-infra/action-commit-push@master
         with:
