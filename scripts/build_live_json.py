@@ -19,7 +19,9 @@ Standard library only, so the GitHub Action needs no extra install. Runs in a fe
 import csv
 import glob
 import json
+import math
 import os
+import re
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
@@ -32,6 +34,7 @@ TOP_CATEGORIES = 60
 NET_NODES = 140       # keywords per cluster map
 NET_EDGES_PER_NODE = 5
 WAVES = 80
+TOP_AUTHORS = 150
 # zeit.de section tags that sit on whole departments; on the map they would pull every topic together
 NET_STOP = {"Politik", "Gesellschaft", "Kultur", "Wirtschaft", "Sport", "Feuilleton", "Wissen", "Panorama", "Arbeit", "Familie", "Geld"}
 TOP_KEYWORDS = 1500
@@ -99,6 +102,163 @@ def month_range(first, last):
         m += 1
         if m == 13:
             y, m = y + 1, 1
+    return out
+
+
+def split_authors(raw):
+    """'Jakob BauerDavid Gutensohn' -> ['Jakob Bauer', 'David Gutensohn']; dpa initials ('voi') -> []."""
+    s = " ".join(raw.split())
+    if not s or re.fullmatch(r"[a-zäöü]{2,4}", s):
+        return []
+    s = re.sub(r"\b(Dr|Prof)\.\s*", "", s)
+    parts = re.split(r"(?<=[a-zäöüßéèáóíç])(?=[A-ZÄÖÜ])", s)  # zeit.de glues bylines together
+    out = []
+    for p in parts:
+        if out and re.fullmatch(r"(?:.*\s)?(Mc|Mac|De|Di|Da|La|Le|Van|Von)", out[-1]):
+            out[-1] += p
+        else:
+            out.append(p)
+    names = [p.strip(" ,;") for p in out if p.strip(" ,;")]
+    return list(dict.fromkeys(names))  # some bylines repeat a name
+
+
+def section_of(link):
+    m = re.match(r"https?://www\.zeit\.de/([^/]+)/", link)
+    if not m:
+        return "andere"
+    s = m.group(1)
+    return "ZEIT (Print)" if s.isdigit() else s
+
+
+def find_series(recs):
+    """Automated series: one author team with at least 100 articles under the same kicker
+    (e.g. the data team's generated "Gehälter im Vergleich" pages)."""
+    groups = Counter((r["c"], tuple(sorted(r["a"]))) for r in recs if r["a"])
+    return {g for g, n in groups.items() if n >= 100}
+
+
+def author_stats(recs, months, mi):
+    series = find_series(recs)
+    per_m = defaultdict(lambda: [0] * len(months))
+    per_m_all = defaultdict(lambda: [0] * len(months))
+    tot = Counter()
+    tot_all = Counter()
+    series_n = Counter()
+    prof = defaultdict(lambda: {"c": Counter(), "k": Counter(), "s": Counter(), "co": Counter(), "h": [0] * 24, "z": 0, "solo": 0, "first": None, "last": None})
+    active = [set() for _ in months]
+    named = kuerzel = 0
+    for r in recs:
+        if r["kz"]:
+            kuerzel += 1
+        if not r["a"]:
+            continue
+        named += 1
+        m = mi[r["d"][:7]]
+        is_series = (r["c"], tuple(sorted(r["a"]))) in series
+        for a in r["a"]:
+            tot_all[a] += 1
+            per_m_all[a][m] += 1
+            active[m].add(a)
+            if is_series:
+                series_n[a] += 1
+                continue  # profiles describe the hand-written work
+            tot[a] += 1
+            per_m[a][m] += 1
+            p = prof[a]
+            p["c"][r["c"]] += 1
+            p["k"].update(r["k"])
+            p["s"][section_of(r["l"])] += 1
+            p["h"][min(23, r["h"])] += 1
+            p["z"] += r["z"]
+            p["solo"] += len(r["a"]) == 1
+            p["co"].update(x for x in r["a"] if x != a)
+            p["first"] = p["first"] or r["d"]
+            p["last"] = r["d"]
+    top = [a for a, _ in tot.most_common(TOP_AUTHORS)]
+    top += [a for a, _ in tot_all.most_common(20) if a not in top]  # series authors stay reachable
+    profiles = []
+    for a in top:
+        p = prof[a]
+        profiles.append({
+            "name": a, "n": tot[a], "m": per_m[a], "n_all": tot_all[a], "m_all": per_m_all[a], "series": series_n[a],
+            "first": p["first"], "last": p["last"],
+            "z": p["z"], "solo": p["solo"], "h": p["h"],
+            "cats": p["c"].most_common(5), "kws": p["k"].most_common(8),
+            "sections": p["s"].most_common(4), "co": p["co"].most_common(5),
+        })
+    series_list = sorted(({"c": c, "a": list(a), "n": n} for (c, a), n in
+                          Counter((r["c"], tuple(sorted(r["a"]))) for r in recs if r["a"]).items() if (c, a) in series),
+                         key=lambda x: -x["n"])
+    return {"named_articles": named, "kuerzel_articles": kuerzel, "distinct": len(tot_all),
+            "series_articles": sum(x["n"] for x in series_list), "series": series_list[:12],
+            "active_m": [len(s) for s in active], "top": profiles}
+
+
+def desk_split(recs, months, mi):
+    """Agency ticker (zeit.de/news/…) against articles from the ZEIT newsroom (every other section)."""
+    out = {"ticker": [0] * len(months), "redaktion": [0] * len(months), "ticker_z": [0] * len(months), "redaktion_z": [0] * len(months)}
+    sect = defaultdict(lambda: [0] * len(months))
+    for r in recs:
+        m = mi[r["d"][:7]]
+        kind = "ticker" if "/news/" in r["l"] else "redaktion"
+        out[kind][m] += 1
+        out[kind + "_z"][m] += r["z"]
+        if kind == "redaktion":
+            sect[section_of(r["l"])][m] += 1
+    names = sorted(sect, key=lambda s: -sum(sect[s]))[:12]
+    out["sections"] = {"names": names, "m": [sect[s] for s in names]}
+    return out
+
+
+REGION_SOURCES = {
+    "dpa Berlin/Brandenburg": "BB", "dpa Bayern": "BY", "dpa Baden-Württemberg": "BW", "dpa Sachsen": "SN",
+    "dpa Nordrhein-Westfalen": "NW", "dpa Hamburg/Schleswig-Holstein": "HHSH", "dpa Niedersachsen": "NI",
+    "dpa Hessen": "HE", "dpa Rheinland-Pfalz/Saarland": "RPSL", "dpa Thüringen": "TH",
+    "dpa Mecklenburg-Vorpommern": "MV", "dpa Sachsen-Anhalt": "ST",
+}
+
+
+def region_profiles(rs):
+    """Per dpa regional service: volume, and the keywords most typical for it compared with all others."""
+    allk = Counter()
+    by = defaultdict(Counter)
+    n = Counter()
+    for r in rs:
+        reg = REGION_SOURCES.get(r["s"])
+        allk.update(r["k"])
+        if reg:
+            n[reg] += 1
+            by[reg].update(r["k"])
+    total = max(1, len(rs))
+    out = {}
+    for reg, cnt in by.items():
+        nr = max(1, n[reg])
+        scored = []
+        for k, c in cnt.items():
+            if c < max(8, nr // 400):
+                continue
+            lift = (c / nr) / (allk[k] / total)
+            if lift < 2:
+                continue
+            scored.append((lift * math.log(c), k, c, round(lift, 1)))
+        scored.sort(reverse=True)
+        out[reg] = {"n": n[reg], "typ": [[k, c, l] for _, k, c, l in scored[:10]],
+                    "top": [[k, c] for k, c in cnt.most_common(6)]}
+    return out
+
+
+def headline_style(recs, months, mi):
+    keys = ["n", "len", "q", "quote", "colon", "num"]
+    out = {k: [0] * len(months) for k in keys}
+    for r in recs:
+        t = r["t"]
+        m = mi[r["d"][:7]]
+        out["n"][m] += 1
+        out["len"][m] += len(t)
+        out["q"][m] += t.rstrip().endswith("?")
+        out["quote"][m] += bool(re.search(r"[»«„“\"”]", t))
+        out["colon"][m] += ": " in t
+        out["num"][m] += bool(re.search(r"\d", t))
     return out
 
 
@@ -239,7 +399,12 @@ def news_waves(recs, vocab, first_day):
         if per_day[d] >= 1:  # one big day spikes several related keywords; keep the strongest
             continue
         per_day[d] += 1
-        out.append({"k": k, "d": d, "n": n, "base": base, "x": score, "t": titles_by[(k, d)]})
+        days = by_kw[k]
+        dd = date.fromisoformat(d)
+        after = [days.get((dd + timedelta(days=i)).isoformat(), 0) for i in range(1, 22)]
+        calm = next((i + 1 for i, c in enumerate(after) if c <= max(2, n * 0.2)), None)  # back to a fifth of the peak
+        out.append({"k": k, "d": d, "n": n, "base": base, "x": score, "t": titles_by[(k, d)],
+                    "calm": calm, "after14": sum(after[:14])})
         if len(out) >= WAVES:
             break
     return out
@@ -284,6 +449,8 @@ def main():
             "s": clean_source(source),
             "z": z or paywall.strip() == "true",
             "tt": titles[key],
+            "a": split_authors(_author),
+            "kz": bool(re.fullmatch(r"[a-zäöü]{2,4}", " ".join(_author.split()))),
         })
     recs.sort(key=lambda r: r["pub"])
 
@@ -378,6 +545,10 @@ def main():
     networks = {wid: keyword_network([r for r in recs if lo <= mi[r["d"][:7]] <= hi]) for wid, (lo, hi) in windows.items()}
     waves = news_waves(recs, set(keywords["names"]), first_day)
     retitled = retitle_stats(recs, months, mi)
+    authors = author_stats(recs, months, mi)
+    desk = desk_split(recs, months, mi)
+    regions = {wid: region_profiles([r for r in recs if lo <= mi[r["d"][:7]] <= hi]) for wid, (lo, hi) in windows.items()}
+    style = headline_style(recs, months, mi)
     dedup = {
         "rows": total_rows,
         "by_link": len(articles),
@@ -416,6 +587,10 @@ def main():
         "networks": networks,
         "waves": waves,
         "retitled": retitled,
+        "authors": authors,
+        "desk": desk,
+        "regions": regions,
+        "style": style,
     }
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(OUT_FILE, "w", encoding="utf-8") as fh:
